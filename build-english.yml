@@ -1,0 +1,81 @@
+name: Build English APK
+
+# Run it from the "Actions" tab: Build English APK -> Run workflow.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # lets the build attach the APK to a Release
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Get the source code
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Translate the app to English
+        run: |
+          test -f translate_en.py || { echo "translate_en.py is missing from the repository root"; exit 1; }
+          python3 translate_en.py --strict
+
+      - name: Rebuild the 3D viewer
+        run: |
+          npm --prefix viewer-web ci --no-audit --no-fund
+          npm --prefix viewer-web run build
+
+      - name: Install Android SDK, NDK and CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Download the Brush GPU library
+        run: bash tools/fetch_brush_experimental.sh third_party/brush/brush-aar-release.aar
+
+      - name: Create the signing key
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build the APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease -PcaptureBrushAar=third_party/brush/brush-aar-release.aar --stacktrace
+
+      - name: Name the APK
+        run: cp app/build/outputs/apk/release/app-release.apk MosaicEarth-Capture-0.4.2-EN-arm64.apk
+
+      - name: Keep the APK as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MosaicEarth-Capture-EN
+          path: MosaicEarth-Capture-0.4.2-EN-arm64.apk
+
+      - name: Publish the APK on the Releases page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "english-${{ github.run_number }}" MosaicEarth-Capture-0.4.2-EN-arm64.apk \
+            --target "${{ github.sha }}" \
+            --title "MosaicEarth Capture 0.4.2 (English) - build ${{ github.run_number }}" \
+            --notes "English build of MosaicEarth Capture 0.4.2. Signed with a debug key: uninstall any other build first."
