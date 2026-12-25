@@ -808,6 +808,8 @@ Result Reconstructor::run(const std::string& outputDir, const std::string& image
             // Augment with sparse points so small or low-texture scenes still yield complete geometry
             workingPoints.insert(workingPoints.end(), sparse.begin(), sparse.end());
         }
+        // Object scans: keep only the object (drop floor, walls and furniture). Not used for aerial scenes.
+        if (!opt_.aerialScene) workingPoints = isolateObject(s, workingPoints);
         res.densePoints = int(workingPoints.size());
 
         // 5. Dense Point Cloud (.ply)

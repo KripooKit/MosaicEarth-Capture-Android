@@ -1,5 +1,6 @@
 // Parallax: SIFT feature extraction (RootSIFT) and mutual ratio-test matching.
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <cstdlib>
 #include <opencv2/features2d.hpp>
 #include <opencv2/flann.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -42,6 +43,17 @@ bool extractFeatures(State& s, int imageIndex) {
     cv::Mat work;
     if (scale < 1.0) cv::resize(gray, work, cv::Size(), scale, scale, cv::INTER_AREA);
     else work = gray;
+
+    // Contrast-limited adaptive histogram equalisation (CLAHE). Dark, flat fabric otherwise gives almost no
+    // keypoints. Only the detector input is changed; point colours come from the untouched colour image.
+    {
+        const char* e = std::getenv("PARALLAX_CLAHE");
+        if (e && e[0] == '1') {
+            cv::Mat enh;
+            cv::createCLAHE(3.0, cv::Size(8, 8))->apply(work, enh);
+            work = enh;
+        }
+    }
 
     // Lowe's SIFT, the de-facto standard detector/descriptor for SfM (patent expired 2020).
     auto sift = cv::SIFT::create(s.opt.maxFeatures, 3, 0.02, 10.0, 1.6);

@@ -115,6 +115,7 @@ struct DensePoint {
     cv::Vec3b rgb;
 };
 std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progress, float p0, float p1);
+std::vector<DensePoint> isolateObject(const State& s, const std::vector<DensePoint>& pts);
 
 // io.cpp
 bool writePly(const std::string& path, const std::vector<DensePoint>& pts);

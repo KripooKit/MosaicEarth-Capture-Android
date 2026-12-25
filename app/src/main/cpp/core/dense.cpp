@@ -22,6 +22,17 @@
 namespace parallax {
 namespace {
 
+// Tuning knobs. Defaults depend on the scene type (see denseReconstruct); the PARALLAX_* environment variables only
+// exist so the engine can be experimented with on a desktop and are never set on a phone.
+double envNum(const char* name, double def) {
+    const char* v = std::getenv(name);
+    return v ? std::atof(v) : def;
+}
+int g_uniq = 10, g_nb = 2;
+bool g_multi = false, g_clahe = false;
+double g_tol = 0.02;
+
+
 struct View {
     cv::Matx33d K;  // dense-resolution, undistorted
     cv::Size size;
@@ -110,7 +121,9 @@ cv::Mat pairDepth(const State& s, int ri, int ni, const std::vector<int>& shared
         r2 = shifted;
     }
     const int bs = 5;
-    auto sgbm = cv::StereoSGBM::create(0, numD, bs, 8 * bs * bs, 32 * bs * bs, 1, 31, 10, 120, 2,
+    const int uniq = int(envNum("PARALLAX_UNIQ", g_uniq));
+    const int speckleWin = int(envNum("PARALLAX_SPECKLE", 120));
+    auto sgbm = cv::StereoSGBM::create(0, numD, bs, 8 * bs * bs, 32 * bs * bs, 1, 31, uniq, speckleWin, 2,
                                        cv::StereoSGBM::MODE_SGBM_3WAY);
     cv::Mat d16;
     sgbm->compute(r1, r2, d16);
@@ -173,9 +186,15 @@ struct Voxel {
     int count = 0, views = 0, lastView = -1;
 };
 
+
 }  // namespace
 
 std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progress, float p0, float p1) {
+    // Object / scene scans: more neighbouring photos per view, majority agreement instead of strict two-way agreement,
+    // and a gentler uniqueness test. This is what recovers plain, dark surfaces. Aerial scans keep the original settings.
+    if (s.opt.aerialScene) { g_nb = 2; g_multi = false; g_tol = 0.02; g_uniq = 10; }
+    else { g_nb = s.opt.maxDenseImages <= 24 ? 4 : 6; g_multi = true; g_tol = 0.03; g_uniq = 5; }
+    g_clahe = false;
     std::vector<int> reg;
     for (size_t i = 0; i < s.images.size(); ++i)
         if (s.images[i].registered) reg.push_back(int(i));
@@ -243,11 +262,15 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
         cv::Mat refImg, refGray;
         cv::resize(refFull, refImg, rv.size, 0, 0, cv::INTER_AREA);
         cv::cvtColor(refImg, refGray, cv::COLOR_BGR2GRAY);
+        const bool useClahe = envNum("PARALLAX_CLAHE", g_clahe ? 1 : 0) != 0;
+        cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(3.0, cv::Size(8, 8));
+        if (useClahe) clahe->apply(refGray, refGray);
         cv::Mat refColor;  // undistorted colour for point colours
         cv::undistort(refImg, refColor, scaledK(ca, rv.scale), distortionVector(ca), cv::Mat(rv.K));
 
         std::vector<cv::Mat> depths;
-        for (size_t c = 0; c < cand.size() && depths.size() < 2; ++c) {
+        const size_t maxNb = std::min<size_t>(8, size_t(envNum("PARALLAX_NB", g_nb)));
+        for (size_t c = 0; c < cand.size() && depths.size() < maxNb; ++c) {
             const int nj = cand[c].second;
             const CameraModel& cb = s.cameras[s.images[nj].camera];
             cv::Mat nbFull = cv::imread(s.images[nj].input.path, cv::IMREAD_GRAYSCALE);
@@ -255,6 +278,7 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
             const double sb = std::min(1.0, s.opt.denseMaxSide / double(std::max(cb.width, cb.height)));
             cv::Mat nb;
             cv::resize(nbFull, nb, cv::Size(), sb, sb, cv::INTER_AREA);
+            if (useClahe) clahe->apply(nb, nb);
             std::vector<int> sh;
             std::set_intersection(seen[ri].begin(), seen[ri].end(), seen[nj].begin(), seen[nj].end(), std::back_inserter(sh));
             cv::Mat d = pairDepth(s, ri, nj, sh, refGray, nb, rv);
@@ -275,13 +299,32 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
             std::fprintf(stderr, "  xcheck ref %d: both=%d rel p10=%.4f p50=%.4f p90=%.4f\n", ri, both,
                          percentile(rel, 0.1), percentile(rel, 0.5), percentile(rel, 0.9));
         }
-        if (depths.size() == 2) {
+        if (depths.size() == 2 && envNum("PARALLAX_MULTI", g_multi ? 1 : 0) == 0) {
             for (int y = 0; y < depth.rows; ++y) {
                 float* d0 = depth.ptr<float>(y);
                 const float* d1 = depths[1].ptr<float>(y);
                 for (int x = 0; x < depth.cols; ++x) {
                     if (d0[x] > 0 && d1[x] > 0 && std::abs(d0[x] - d1[x]) < 0.015f * d0[x]) d0[x] = 0.5f * (d0[x] + d1[x]);
                     else d0[x] = 0;
+                }
+            }
+        } else if (depths.size() >= 2) {
+            // N-view consensus: a depth is kept when at least two neighbours agree with the median.
+            const float tol = float(envNum("PARALLAX_TOL", g_tol));
+            const bool keepSingle = envNum("PARALLAX_SINGLE", 0) != 0;
+            for (int y = 0; y < depth.rows; ++y) {
+                float* out = depth.ptr<float>(y);
+                for (int x = 0; x < depth.cols; ++x) {
+                    float v[8]; int n = 0;
+                    for (const auto& dm : depths) { const float z = dm.at<float>(y, x); if (z > 0) v[n++] = z; }
+                    if (n == 0) { out[x] = 0; continue; }
+                    std::sort(v, v + n);
+                    const float med = v[n / 2];
+                    float sum = 0; int agree = 0;
+                    for (int q = 0; q < n; ++q) if (std::abs(v[q] - med) < tol * med) { sum += v[q]; ++agree; }
+                    if (agree >= 2) out[x] = sum / agree;
+                    else if (n == 1 && keepSingle) out[x] = v[0];
+                    else out[x] = 0;
                 }
             }
         }
@@ -363,6 +406,139 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
         out.push_back(p);
     }
     return out;
+}
+
+// ---- Object isolation ---------------------------------------------------------------------------------
+// For "Object" scans: find the floor plane, find where the camera view-lines converge (the object), and keep only the
+// connected cluster of points above the floor that sits there. Floor, walls and furniture outside the camera ring go.
+std::vector<DensePoint> isolateObject(const State& s, const std::vector<DensePoint>& pts) {
+    const bool dbg = std::getenv("PARALLAX_DEBUG") != nullptr;
+    if (pts.size() < 3000) return pts;
+    std::vector<cv::Vec3d> cams, axes;
+    for (const auto& im : s.images)
+        if (im.registered) { cams.push_back(im.centre()); axes.emplace_back(im.R(2, 0), im.R(2, 1), im.R(2, 2)); }
+    if (cams.size() < 4) return pts;
+
+    // Robust extent of the cloud.
+    std::vector<double> c0v, c1v, c2v;
+    for (size_t i = 0; i < pts.size(); i += 5) { c0v.push_back(pts[i].X[0]); c1v.push_back(pts[i].X[1]); c2v.push_back(pts[i].X[2]); }
+    const double extent = std::max({percentile(c0v, 0.95) - percentile(c0v, 0.05), percentile(c1v, 0.95) - percentile(c1v, 0.05),
+                                    percentile(c2v, 0.95) - percentile(c2v, 0.05)});
+    if (extent <= 0) return pts;
+
+    // 1. Dominant plane (the floor) by RANSAC.
+    const double thr = 0.012 * extent;
+    std::vector<cv::Vec3d> sample;
+    const size_t step = std::max<size_t>(1, pts.size() / 30000);
+    for (size_t i = 0; i < pts.size(); i += step) sample.emplace_back(pts[i].X[0], pts[i].X[1], pts[i].X[2]);
+    uint32_t rs = 12345u;
+    auto rnd = [&]() { rs = rs * 1664525u + 1013904223u; return size_t(rs >> 8) % sample.size(); };
+    cv::Vec3d bn(0, 0, 1); double bd = 0; size_t bestIn = 0;
+    for (int it = 0; it < 400; ++it) {
+        const cv::Vec3d a = sample[rnd()], b = sample[rnd()], c = sample[rnd()];
+        cv::Vec3d n = (b - a).cross(c - a);
+        const double nn = cv::norm(n);
+        if (nn < 1e-12) continue;
+        n /= nn;
+        const double d = -n.dot(a);
+        size_t in = 0;
+        for (const auto& q : sample) if (std::abs(n.dot(q) + d) < thr) ++in;
+        if (in > bestIn) { bestIn = in; bn = n; bd = d; }
+    }
+    const double floorFrac = double(bestIn) / double(sample.size());
+    if (floorFrac < 0.10) { if (dbg) std::fprintf(stderr, "isolate: no dominant floor (%.0f%%), keeping all\n", 100 * floorFrac); return pts; }
+    double camH = 0; for (const auto& c : cams) camH += bn.dot(c) + bd;
+    if (camH < 0) { bn = -bn; bd = -bd; }
+
+    // 2. Where the cameras look: least-squares intersection of all optical axes (robust: one refit without outliers).
+    cv::Vec3d target(0, 0, 0);
+    std::vector<char> use(cams.size(), 1);
+    for (int pass = 0; pass < 2; ++pass) {
+        cv::Matx33d A = cv::Matx33d::zeros(); cv::Vec3d b(0, 0, 0);
+        for (size_t i = 0; i < cams.size(); ++i) {
+            if (!use[i]) continue;
+            const cv::Vec3d a = cv::normalize(axes[i]);
+            const cv::Matx33d M = cv::Matx33d::eye() - cv::Matx33d(a[0] * a[0], a[0] * a[1], a[0] * a[2], a[1] * a[0], a[1] * a[1], a[1] * a[2], a[2] * a[0], a[2] * a[1], a[2] * a[2]);
+            A += M; b += M * cams[i];
+        }
+        if (std::abs(cv::determinant(A)) < 1e-12) return pts;
+        target = A.inv() * b;
+        std::vector<double> dist;
+        for (size_t i = 0; i < cams.size(); ++i) { const cv::Vec3d a = cv::normalize(axes[i]); const cv::Vec3d w = target - cams[i]; dist.push_back(cv::norm(w - a * w.dot(a))); }
+        const double md = percentile(dist, 0.5);
+        for (size_t i = 0; i < cams.size(); ++i) use[i] = dist[i] < 2.5 * std::max(md, 1e-9);
+    }
+    const cv::Vec3d c0 = target - bn * (bn.dot(target) + bd);  // target projected onto the floor
+    cv::Vec3d u = bn.cross(cv::Vec3d(1, 0, 0)); if (cv::norm(u) < 1e-3) u = bn.cross(cv::Vec3d(0, 1, 0));
+    u = cv::normalize(u); const cv::Vec3d v = bn.cross(u);
+    std::vector<double> ringD;
+    for (const auto& c : cams) { const cv::Vec3d w = c - c0; ringD.push_back(std::hypot(w.dot(u), w.dot(v))); }
+    const double ringR = percentile(ringD, 0.5);
+
+    // 3. Candidate cells: above the floor and inside the camera ring.
+    const double g = extent / 110.0;
+    auto keyOf = [](int64_t a, int64_t b, int64_t c) { return (uint64_t(a & 0x1FFFFF) << 42) | (uint64_t(b & 0x1FFFFF) << 21) | uint64_t(c & 0x1FFFFF); };
+    struct Cell { int64_t a, b, c; int count = 0; int comp = -1; };
+    std::unordered_map<uint64_t, int> cellIdx; std::vector<Cell> cells;
+    std::vector<int> ptCell(pts.size(), -1);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const cv::Vec3d p(pts[i].X[0], pts[i].X[1], pts[i].X[2]);
+        const double h = bn.dot(p) + bd;
+        if (h < 2.0 * thr) continue;
+        const cv::Vec3d w = p - c0;
+        if (std::hypot(w.dot(u), w.dot(v)) > 0.9 * ringR) continue;
+        const int64_t a = int64_t(std::floor(w.dot(u) / g)), b = int64_t(std::floor(w.dot(v) / g)), c = int64_t(std::floor(h / g));
+        const uint64_t k = keyOf(a, b, c);
+        auto it = cellIdx.find(k);
+        if (it == cellIdx.end()) { it = cellIdx.emplace(k, int(cells.size())).first; cells.push_back({a, b, c}); }
+        cells[it->second].count++; ptCell[i] = it->second;
+    }
+    if (cells.empty()) return pts;
+
+    // 4. Connected components over cells; gaps of up to two empty cells are bridged (plain fabric leaves holes).
+    int ncomp = 0; std::vector<int> stack;
+    for (size_t i = 0; i < cells.size(); ++i) {
+        if (cells[i].comp >= 0) continue;
+        cells[i].comp = ncomp; stack.assign(1, int(i));
+        while (!stack.empty()) {
+            const int ci = stack.back(); stack.pop_back();
+            const Cell cc = cells[ci];
+            for (int da = -2; da <= 2; ++da) for (int db = -2; db <= 2; ++db) for (int dc = -2; dc <= 2; ++dc) {
+                if (!da && !db && !dc) continue;
+                auto it = cellIdx.find(keyOf(cc.a + da, cc.b + db, cc.c + dc));
+                if (it != cellIdx.end() && cells[it->second].comp < 0) { cells[it->second].comp = ncomp; stack.push_back(it->second); }
+            }
+        }
+        ++ncomp;
+    }
+    std::vector<double> cnt(ncomp, 0), sa(ncomp, 0), sb(ncomp, 0);
+    for (const auto& c : cells) { cnt[c.comp] += c.count; sa[c.comp] += c.count * (c.a + 0.5) * g; sb[c.comp] += c.count * (c.b + 0.5) * g; }
+    int best = 0; double bestScore = -1;
+    for (int k = 0; k < ncomp; ++k) {
+        const double d = std::hypot(sa[k] / cnt[k], sb[k] / cnt[k]);
+        const double score = cnt[k] * std::exp(-std::pow(d / (0.5 * ringR), 2));
+        if (score > bestScore) { bestScore = score; best = k; }
+    }
+    // 5. An object seen from several sides is several separate "walls" in the point cloud. Keep the best cluster plus
+    //    every other substantial cluster that lies close to it, measured against the size of the best cluster.
+    std::vector<double> amin(ncomp, 1e30), amax(ncomp, -1e30), bmin(ncomp, 1e30), bmax(ncomp, -1e30);
+    for (const auto& c : cells) {
+        amin[c.comp] = std::min(amin[c.comp], c.a * g); amax[c.comp] = std::max(amax[c.comp], (c.a + 1) * g);
+        bmin[c.comp] = std::min(bmin[c.comp], c.b * g); bmax[c.comp] = std::max(bmax[c.comp], (c.b + 1) * g);
+    }
+    const double diam = std::hypot(amax[best] - amin[best], bmax[best] - bmin[best]);
+    const double cax = sa[best] / cnt[best], cbx = sb[best] / cnt[best];
+    std::vector<char> take(ncomp, 0); int taken = 0;
+    for (int k = 0; k < ncomp; ++k) {
+        const double d = std::hypot(sa[k] / cnt[k] - cax, sb[k] / cnt[k] - cbx);
+        if (k == best || (cnt[k] >= 0.01 * cnt[best] && d < 0.9 * diam)) { take[k] = 1; ++taken; }
+    }
+    std::vector<DensePoint> keep;
+    for (size_t i = 0; i < pts.size(); ++i) if (ptCell[i] >= 0 && take[cells[ptCell[i]].comp]) keep.push_back(pts[i]);
+    if (dbg) std::fprintf(stderr, "isolate: floor %.0f%% of cloud, ring radius %.2f, %d components (%d kept), kept %zu of %zu points (extent %.2f)\n",
+                          100 * floorFrac, ringR, ncomp, taken, keep.size(), pts.size(), extent);
+    if (keep.size() < 800 || keep.size() < pts.size() / 50) return pts;  // nothing convincing: do not destroy the cloud
+    return keep;
 }
 
 }  // namespace parallax
